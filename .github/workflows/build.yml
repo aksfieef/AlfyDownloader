@@ -1,316 +1,316 @@
 name: Universal Builder (APK & Magisk) & Release
 
 on:
-push:
-branches: [ main, master ]
-workflow_dispatch:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
 
 permissions:
-contents: write
+  contents: write
 
 concurrency:
-group: build-${{ github.ref }}
-cancel-in-progress: true
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-build:
-runs-on: ubuntu-latest
-
-steps:
-  # ==========================================
-  # 1. CHECKOUT
-  # ==========================================
-  - name: Checkout Code
-    uses: actions/checkout@v4
-    with:
-      fetch-depth: 0
-
-  # ==========================================
-  # 2. FIND AND EXTRACT PROJECT
-  # ==========================================
-  - name: Find, Extract, and Detect Project Type
-    shell: bash
-    run: |
-      set -euo pipefail
-
-      ZIP=""
-      BEST=0
-
-      for z in ./*.zip; do
-        [ -f "$z" ] || continue
-
-        t=$(git log -1 --format=%ct -- "$z" 2>/dev/null || echo 0)
-        t=${t:-0}
-
-        if [ -z "$ZIP" ] || [ "$t" -gt "$BEST" ]; then
-          ZIP="$z"
-          BEST="$t"
-        fi
-      done
-
-      if [ -z "$ZIP" ]; then
-        echo "ERROR: ZIP proyek tidak ditemukan!"
-        exit 1
-      fi
-
-      echo "Menggunakan ZIP: $ZIP"
-
-      FALLBACK_NAME=$(basename "$ZIP" .zip | tr -d ' ')
-
-      mkdir -p ./temp_project
-      unzip -q "$ZIP" -d ./temp_project
-
-      while IFS= read -r -d '' nested; do
-        unzip -q -o "$nested" -d ./temp_project
-      done < <(find ./temp_project -maxdepth 3 -type f -name "*.zip" -print0)
-
-      # Deteksi Gradle
-      SETTINGS=$(find ./temp_project -type f -name "settings.gradle" -o -name "settings.gradle.kts" | head -n 1 || true)
-
-      IS_GRADLE=false
-      IS_MAGISK=false
-      PROJ_DIR=""
-      MOD_DIR=""
-      APP_NAME=""
-
-      if [ -n "$SETTINGS" ]; then
-        PROJ_DIR=$(dirname "$SETTINGS")
-        IS_GRADLE=true
-
-        APP_NAME=$(grep -hE 'rootProject\.name[[:space:]]*=' "$PROJ_DIR"/settings.gradle* 2>/dev/null \
-          | head -n 1 \
-          | sed -E "s/.*=[[:space:]]*['\"]([^'\"]+)['\"].*/\1/" || true)
-      fi
-
-      # Deteksi Magisk
-      MOD_PROP=$(find ./temp_project -type f -name "module.prop" | head -n 1 || true)
-
-      if [ -n "$MOD_PROP" ]; then
-        MOD_DIR=$(dirname "$MOD_PROP")
-        IS_MAGISK=true
-
-        if [ -z "$APP_NAME" ]; then
-          APP_NAME=$(sed -n 's/^name=//p' "$MOD_PROP" | head -n 1 | tr -d ' ')
-        fi
-      fi
-
-      APP_NAME=${APP_NAME:-$FALLBACK_NAME}
-
-      {
-        echo "IS_GRADLE=$IS_GRADLE"
-        echo "IS_MAGISK=$IS_MAGISK"
-        echo "APP_NAME=$APP_NAME"
-        echo "PROJ_DIR=$PROJ_DIR"
-        echo "MOD_DIR=$MOD_DIR"
-      } >> "$GITHUB_ENV"
-
-      echo "Project: $APP_NAME"
-      echo "Gradle: $IS_GRADLE"
-      echo "Magisk: $IS_MAGISK"
-
-      if [ "$IS_GRADLE" = false ] && [ "$IS_MAGISK" = false ]; then
-        echo "ERROR: Proyek Gradle maupun Magisk tidak ditemukan."
-        exit 1
-      fi
-
-  # ==========================================
-  # 3. JAVA
-  # ==========================================
-  - name: Set up JDK 17
-    if: env.IS_GRADLE == 'true'
-    uses: actions/setup-java@v4
-    with:
-      distribution: temurin
-      java-version: '17'
-
-  # ==========================================
-  # 4. GRADLE
-  # ==========================================
-  - name: Setup Gradle
-    if: env.IS_GRADLE == 'true'
-    uses: gradle/actions/setup-gradle@v4
-    with:
-      gradle-version: '8.13'
-
-  # ==========================================
-  # 5. BUILD APK
-  # ==========================================
-  - name: Build APK
-    if: env.IS_GRADLE == 'true'
-    working-directory: ${{ env.PROJ_DIR }}
-    shell: bash
-    run: |
-      set -euo pipefail
-
-      if [ -f gradlew ]; then
-        chmod +x gradlew
-        ./gradlew --no-daemon clean assembleDebug assembleRelease
-      else
-        gradle --no-daemon clean assembleDebug assembleRelease
-      fi
-
-  # ==========================================
-  # 6. VERIFY SIGNING AND PACKAGE APK
-  # ==========================================
-  - name: Verify Signing and Package APKs
-    if: env.IS_GRADLE == 'true'
-    id: ver
-    working-directory: ${{ env.PROJ_DIR }}
-    shell: bash
-    run: |
-      set -euo pipefail
-
-      APP_NAME="${{ env.APP_NAME }}"
-      RUN_NUM="${{ github.run_number }}"
-
-      VN=$(grep -hE 'versionName[[:space:]]*=' app/build.gradle* 2>/dev/null \
-        | head -n 1 \
-        | sed -E 's/.*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/' || true)
-
-      VN=${VN:-1.0}
-
-      # ======================================
-      # GUNAKAN KEYSTORE TETAP MILIK PROYEK
-      # ======================================
-
-      KS_PATH="$PWD/app/alfy-debug.keystore"
-      KS_PASS="android"
-      KS_ALIAS="androiddebugkey"
-
-      if [ ! -f "$KS_PATH" ]; then
-        echo "ERROR: Keystore tetap tidak ditemukan!"
-        echo "Lokasi yang diharapkan: $KS_PATH"
-        exit 1
-      fi
-
-      # Pastikan keystore valid
-      keytool -list \
-        -keystore "$KS_PATH" \
-        -storepass "$KS_PASS" \
-        -alias "$KS_ALIAS"
-
-      # ======================================
-      # TEMUKAN APK
-      # ======================================
-
-      DEBUG_APK=$(find "$PWD" -type f -path '*/build/outputs/apk/debug/*.apk' -print -quit)
-
-      RELEASE_APK=$(find "$PWD" -type f -path '*/build/outputs/apk/release/*.apk' -print -quit)
-
-      if [ -z "$DEBUG_APK" ] || [ -z "$RELEASE_APK" ]; then
-        echo "ERROR: APK Debug atau Release tidak ditemukan!"
-        exit 1
-      fi
-
-      # ======================================
-      # VERIFIKASI SERTIFIKAT
-      # ======================================
-
-      SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-
-      if [ -z "$SDK_ROOT" ]; then
-        echo "ERROR: Android SDK tidak ditemukan!"
-        exit 1
-      fi
-
-      BT_DIR=$(find "$SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
-
-      APKSIGNER="$BT_DIR/apksigner"
-
-      if [ ! -x "$APKSIGNER" ]; then
-        echo "ERROR: apksigner tidak ditemukan!"
-        exit 1
-      fi
-
-      EXPECTED_CERT=$(keytool -exportcert \
-        -keystore "$KS_PATH" \
-        -storepass "$KS_PASS" \
-        -alias "$KS_ALIAS" | sha256sum | awk '{print tolower($1)}')
-
-      verify_certificate() {
-        local APK="$1"
-        local OUTPUT
-        local ACTUAL_CERT
-
-        OUTPUT=$("$APKSIGNER" verify --print-certs "$APK")
-
-        ACTUAL_CERT=$(printf '%s\n' "$OUTPUT" \
-          | sed -nE 's/.*certificate SHA-256 digest: ([0-9A-Fa-f:]+).*/\1/p' \
-          | head -n 1 \
-          | tr -d ':' \
-          | tr 'A-F' 'a-f')
-
-        if [ -z "$ACTUAL_CERT" ]; then
-          echo "ERROR: Sertifikat APK tidak dapat dibaca!"
-          exit 1
-        fi
-
-        if [ "$ACTUAL_CERT" != "$EXPECTED_CERT" ]; then
-          echo "ERROR: Sertifikat APK berbeda dari keystore proyek!"
-          echo "Expected: $EXPECTED_CERT"
-          echo "Actual:   $ACTUAL_CERT"
-          exit 1
-        fi
-
-        echo "SERTIFIKAT VALID: $(basename "$APK")"
-      }
-
-      verify_certificate "$DEBUG_APK"
-      verify_certificate "$RELEASE_APK"
-
-      # ======================================
-      # SALIN APK TANPA SIGNING ULANG
-      # ======================================
-
-      cp "$DEBUG_APK" \
-        "$GITHUB_WORKSPACE/${APP_NAME}-v${VN}-debug-${RUN_NUM}.apk"
-
-      cp "$RELEASE_APK" \
-        "$GITHUB_WORKSPACE/${APP_NAME}-v${VN}-release-universal-${RUN_NUM}.apk"
-
-      echo "APK berhasil diverifikasi dan disiapkan."
-
-      echo "APP_VER=v${VN}-${RUN_NUM}" >> "$GITHUB_OUTPUT"
-
-  # ==========================================
-  # 7. PACKAGE MAGISK
-  # ==========================================
-  - name: Package Magisk Module
-    if: env.IS_MAGISK == 'true'
-    shell: bash
-    run: |
-      set -euo pipefail
-
-      MOD_DIR="${{ env.MOD_DIR }}"
-      APP_NAME="${{ env.APP_NAME }}"
-      RUN_NUM="${{ github.run_number }}"
-
-      cd "$MOD_DIR"
-
-      if [ ! -f module.prop ]; then
-        echo "ERROR: module.prop tidak ditemukan!"
-        exit 1
-      fi
-
-      ZIP_NAME="${APP_NAME}-Magisk-${RUN_NUM}.zip"
-
-      zip -r "$GITHUB_WORKSPACE/$ZIP_NAME" . \
-        -x "*.git*" "*.DS_Store*"
-
-      echo "Magisk berhasil dikemas: $ZIP_NAME"
-
-  # ==========================================
-  # 8. CREATE RELEASE
-  # ==========================================
-  - name: Create Release and Upload Artifacts
-    uses: softprops/action-gh-release@v2
-    with:
-      tag_name: ${{ steps.ver.outputs.APP_VER || format('magisk-{0}', github.run_number) }}
-      name: "${{ env.APP_NAME }} Release"
-      files: |
-        ${{ github.workspace }}/*.apk
-        ${{ github.workspace }}/*.zip
-      draft: false
-      prerelease: false
-    env:
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      # ==========================================
+      # 1. CHECKOUT
+      # ==========================================
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ==========================================
+      # 2. FIND AND EXTRACT PROJECT
+      # ==========================================
+      - name: Find, Extract, and Detect Project Type
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZIP=""
+          BEST=0
+
+          for z in ./*.zip; do
+            [ -f "$z" ] || continue
+
+            t=$(git log -1 --format=%ct -- "$z" 2>/dev/null || echo 0)
+            t=${t:-0}
+
+            if [ -z "$ZIP" ] || [ "$t" -gt "$BEST" ]; then
+              ZIP="$z"
+              BEST="$t"
+            fi
+          done
+
+          if [ -z "$ZIP" ]; then
+            echo "ERROR: ZIP proyek tidak ditemukan!"
+            exit 1
+          fi
+
+          echo "Menggunakan ZIP: $ZIP"
+
+          FALLBACK_NAME=$(basename "$ZIP" .zip | tr -d ' ')
+
+          mkdir -p ./temp_project
+          unzip -q "$ZIP" -d ./temp_project
+
+          while IFS= read -r -d '' nested; do
+            unzip -q -o "$nested" -d ./temp_project
+          done < <(find ./temp_project -maxdepth 3 -type f -name "*.zip" -print0)
+
+          # Deteksi Gradle (Karakter aneh  telah dihapus dan diganti dengan tanda kurung yang benar)
+          SETTINGS=$(find ./temp_project -type f \( -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1 || true)
+
+          IS_GRADLE=false
+          IS_MAGISK=false
+          PROJ_DIR=""
+          MOD_DIR=""
+          APP_NAME=""
+
+          if [ -n "$SETTINGS" ]; then
+            PROJ_DIR=$(dirname "$SETTINGS")
+            IS_GRADLE=true
+
+            APP_NAME=$(grep -hE 'rootProject\.name[[:space:]]*=' "$PROJ_DIR"/settings.gradle* 2>/dev/null \
+              | head -n 1 \
+              | sed -E "s/.*=[[:space:]]*['\"]([^'\"]+)['\"].*/\1/" || true)
+          fi
+
+          # Deteksi Magisk
+          MOD_PROP=$(find ./temp_project -type f -name "module.prop" | head -n 1 || true)
+
+          if [ -n "$MOD_PROP" ]; then
+            MOD_DIR=$(dirname "$MOD_PROP")
+            IS_MAGISK=true
+
+            if [ -z "$APP_NAME" ]; then
+              APP_NAME=$(sed -n 's/^name=//p' "$MOD_PROP" | head -n 1 | tr -d ' ')
+            fi
+          fi
+
+          APP_NAME=${APP_NAME:-$FALLBACK_NAME}
+
+          {
+            echo "IS_GRADLE=$IS_GRADLE"
+            echo "IS_MAGISK=$IS_MAGISK"
+            echo "APP_NAME=$APP_NAME"
+            echo "PROJ_DIR=$PROJ_DIR"
+            echo "MOD_DIR=$MOD_DIR"
+          } >> "$GITHUB_ENV"
+
+          echo "Project: $APP_NAME"
+          echo "Gradle: $IS_GRADLE"
+          echo "Magisk: $IS_MAGISK"
+
+          if [ "$IS_GRADLE" = false ] && [ "$IS_MAGISK" = false ]; then
+            echo "ERROR: Proyek Gradle maupun Magisk tidak ditemukan."
+            exit 1
+          fi
+
+      # ==========================================
+      # 3. JAVA
+      # ==========================================
+      - name: Set up JDK 17
+        if: env.IS_GRADLE == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # ==========================================
+      # 4. GRADLE
+      # ==========================================
+      - name: Setup Gradle
+        if: env.IS_GRADLE == 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      # ==========================================
+      # 5. BUILD APK
+      # ==========================================
+      - name: Build APK
+        if: env.IS_GRADLE == 'true'
+        working-directory: ${{ env.PROJ_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew --no-daemon clean assembleDebug assembleRelease
+          else
+            gradle --no-daemon clean assembleDebug assembleRelease
+          fi
+
+      # ==========================================
+      # 6. VERIFY SIGNING AND PACKAGE APK
+      # ==========================================
+      - name: Verify Signing and Package APKs
+        if: env.IS_GRADLE == 'true'
+        id: ver
+        working-directory: ${{ env.PROJ_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP_NAME="${{ env.APP_NAME }}"
+          RUN_NUM="${{ github.run_number }}"
+
+          VN=$(grep -hE 'versionName[[:space:]]*=' app/build.gradle* 2>/dev/null \
+            | head -n 1 \
+            | sed -E 's/.*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/' || true)
+
+          VN=${VN:-1.0}
+
+          # ======================================
+          # GUNAKAN KEYSTORE TETAP MILIK PROYEK
+          # ======================================
+
+          KS_PATH="$PWD/app/alfy-debug.keystore"
+          KS_PASS="android"
+          KS_ALIAS="androiddebugkey"
+
+          if [ ! -f "$KS_PATH" ]; then
+            echo "ERROR: Keystore tetap tidak ditemukan!"
+            echo "Lokasi yang diharapkan: $KS_PATH"
+            exit 1
+          fi
+
+          # Pastikan keystore valid
+          keytool -list \
+            -keystore "$KS_PATH" \
+            -storepass "$KS_PASS" \
+            -alias "$KS_ALIAS"
+
+          # ======================================
+          # TEMUKAN APK
+          # ======================================
+
+          DEBUG_APK=$(find "$PWD" -type f -path '*/build/outputs/apk/debug/*.apk' -print -quit)
+
+          RELEASE_APK=$(find "$PWD" -type f -path '*/build/outputs/apk/release/*.apk' -print -quit)
+
+          if [ -z "$DEBUG_APK" ] || [ -z "$RELEASE_APK" ]; then
+            echo "ERROR: APK Debug atau Release tidak ditemukan!"
+            exit 1
+          fi
+
+          # ======================================
+          # VERIFIKASI SERTIFIKAT
+          # ======================================
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+
+          if [ -z "$SDK_ROOT" ]; then
+            echo "ERROR: Android SDK tidak ditemukan!"
+            exit 1
+          fi
+
+          BT_DIR=$(find "$SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+
+          APKSIGNER="$BT_DIR/apksigner"
+
+          if [ ! -x "$APKSIGNER" ]; then
+            echo "ERROR: apksigner tidak ditemukan!"
+            exit 1
+          fi
+
+          EXPECTED_CERT=$(keytool -exportcert \
+            -keystore "$KS_PATH" \
+            -storepass "$KS_PASS" \
+            -alias "$KS_ALIAS" | sha256sum | awk '{print tolower($1)}')
+
+          verify_certificate() {
+            local APK="$1"
+            local OUTPUT
+            local ACTUAL_CERT
+
+            OUTPUT=$("$APKSIGNER" verify --print-certs "$APK")
+
+            ACTUAL_CERT=$(printf '%s\n' "$OUTPUT" \
+              | sed -nE 's/.*certificate SHA-256 digest: ([0-9A-Fa-f:]+).*/\1/p' \
+              | head -n 1 \
+              | tr -d ':' \
+              | tr 'A-F' 'a-f')
+
+            if [ -z "$ACTUAL_CERT" ]; then
+              echo "ERROR: Sertifikat APK tidak dapat dibaca!"
+              exit 1
+            fi
+
+            if [ "$ACTUAL_CERT" != "$EXPECTED_CERT" ]; then
+              echo "ERROR: Sertifikat APK berbeda dari keystore proyek!"
+              echo "Expected: $EXPECTED_CERT"
+              echo "Actual:   $ACTUAL_CERT"
+              exit 1
+            fi
+
+            echo "SERTIFIKAT VALID: $(basename "$APK")"
+          }
+
+          verify_certificate "$DEBUG_APK"
+          verify_certificate "$RELEASE_APK"
+
+          # ======================================
+          # SALIN APK TANPA SIGNING ULANG
+          # ======================================
+
+          cp "$DEBUG_APK" \
+            "$GITHUB_WORKSPACE/${APP_NAME}-v${VN}-debug-${RUN_NUM}.apk"
+
+          cp "$RELEASE_APK" \
+            "$GITHUB_WORKSPACE/${APP_NAME}-v${VN}-release-universal-${RUN_NUM}.apk"
+
+          echo "APK berhasil diverifikasi dan disiapkan."
+
+          echo "APP_VER=v${VN}-${RUN_NUM}" >> "$GITHUB_OUTPUT"
+
+      # ==========================================
+      # 7. PACKAGE MAGISK
+      # ==========================================
+      - name: Package Magisk Module
+        if: env.IS_MAGISK == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          MOD_DIR="${{ env.MOD_DIR }}"
+          APP_NAME="${{ env.APP_NAME }}"
+          RUN_NUM="${{ github.run_number }}"
+
+          cd "$MOD_DIR"
+
+          if [ ! -f module.prop ]; then
+            echo "ERROR: module.prop tidak ditemukan!"
+            exit 1
+          fi
+
+          ZIP_NAME="${APP_NAME}-Magisk-${RUN_NUM}.zip"
+
+          zip -r "$GITHUB_WORKSPACE/$ZIP_NAME" . \
+            -x "*.git*" "*.DS_Store*"
+
+          echo "Magisk berhasil dikemas: $ZIP_NAME"
+
+      # ==========================================
+      # 8. CREATE RELEASE
+      # ==========================================
+      - name: Create Release and Upload Artifacts
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.APP_VER || format('magisk-{0}', github.run_number) }}
+          name: "${{ env.APP_NAME }} Release"
+          files: |
+            ${{ github.workspace }}/*.apk
+            ${{ github.workspace }}/*.zip
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
